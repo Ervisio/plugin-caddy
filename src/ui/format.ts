@@ -30,3 +30,9 @@ export const dateTime = (ts: number) => new Intl.DateTimeFormat(lang(), { day: '
 export const clock = (ts: number) => new Intl.DateTimeFormat(lang(), { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(ts);
 export const num = (n: number) => new Intl.NumberFormat(lang()).format(n);
 export const daysLeft = (ts: number, now = Date.now()) => Math.floor((ts - now) / 86400e3);
+
+/** An address as a list shows it: a site on Tor as "abcdefgh…xyz.onion" (its 56 characters do not fit). */
+export function displayAddress(a: string): string {
+  const m = a.match(/^http:\/\/([a-z2-7]{56})\.onion(:\d+)?$/);
+  return m ? `${m[1].slice(0, 8)}…${m[1].slice(-4)}.onion` : a;
+}

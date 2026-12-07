@@ -218,3 +218,16 @@
 
 .cd-fbar .ui-field:has(select), .cd-fbar > .ui-select, .cd-range { flex: none; width: 170px; }
 .cd-w-r { border: 0; }
+
+/* Tor (.onion) */
+.cd-net { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; background: var(--surface); border-radius: 12px; padding: 4px; }
+.cd-net button { display: flex; gap: 8px; align-items: flex-start; text-align: start; padding: 8px 10px !important; border-radius: 9px; color: var(--ink2) !important; }
+.cd-net button .ui-icon { flex: none; margin-top: 2px; }
+.cd-net button b { display: block; font-size: 13px; }
+.cd-net button small { display: block; font-size: 12px; color: var(--ink2); font-weight: 400; }
+.cd-net button.is-on { background: var(--acc-s) !important; color: var(--acc) !important; }
+.cd-tor { display: flex; flex-direction: column; gap: 8px; }
+.cd-tor code, .cd-onion code { font-family: var(--cd-mono); font-size: 12px; }
+.cd-onion { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 12px; border-radius: 12px; background: var(--surface); }
+.cd-onion code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.cd-tls.is-tor .ui-icon { color: var(--acc); }

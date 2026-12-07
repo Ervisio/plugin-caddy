@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
-import { upstreamURL, type SiteKind } from '../api/caddyfile';
+import { isOnionSite, upstreamURL, type SiteKind } from '../api/caddyfile';
 import { useCurrent, useNow, type SiteRef } from '../api/state';
 import { t } from '../i18n';
-import { Button, Chip, EmptyState, Input, Sheet, Skeleton, useIsMobile } from '../kit';
+import { Button, Chip, EmptyState, Icon, Input, Sheet, Skeleton, useIsMobile } from '../kit';
 import { go, nav, siteKey } from '../shell/nav';
 import { KindIcon, Reach, TargetLabel, Tls, tlsState, Wire } from '../ui/bits';
 import { ErrorBox } from '../ui/ErrorBox';
+import { displayAddress } from '../ui/format';
 import { SiteEditor } from './SiteEditor';
 
-type Filter = 'all' | 'proxy' | 'files' | 'redirect' | 'off';
+type Filter = 'all' | 'proxy' | 'files' | 'redirect' | 'tor' | 'off';
 
 const isLocal = (host: string) => /^(localhost|127\.|\[?::1\]?|0\.0\.0\.0)/.test(host) || /^\d+\.\d+\.\d+\.\d+$/.test(host);
 
@@ -29,7 +30,7 @@ export function targetOf(s: SiteRef, docker: boolean): { icon: string; text: str
 }
 
 const matches = (s: SiteRef, f: Filter) =>
-  f === 'all' ? true : f === 'off' ? s.disabled : s.disabled ? false : f === 'proxy' ? s.kind === 'proxy' : f === 'files' ? s.kind === 'static' || s.kind === 'php' : s.kind === 'redirect';
+  f === 'all' ? true : f === 'off' ? s.disabled : s.disabled ? false : f === 'tor' ? isOnionSite(s) : f === 'proxy' ? s.kind === 'proxy' : f === 'files' ? s.kind === 'static' || s.kind === 'php' : s.kind === 'redirect';
 
 const hasHttps = (s: SiteRef) => s.addresses.some((a) => !a.startsWith('http://') && !/:80$/.test(a) && !a.startsWith(':'));
 
@@ -55,7 +56,10 @@ export function SitesView() {
   }, [data]);
 
   const sites = cfg.data?.sites ?? [];
-  const open = n.site === 'new' ? 'new' : sites.find((s) => siteKey(s) === n.site);
+  // "new", "new-tor" (a new site on Tor) or "tor:<site key>" (a Tor copy of that site) open an empty editor.
+  const mirror = n.site?.startsWith('tor:') ? sites.find((s) => siteKey(s) === n.site!.slice(4)) : undefined;
+  const isNew = n.site === 'new' || n.site === 'new-tor' || !!mirror;
+  const open = isNew ? 'new' : sites.find((s) => siteKey(s) === n.site);
   const list = useMemo(() => {
     const needle = q.trim().toLowerCase();
     return sites.filter((s) => matches(s, filter) && (!needle || [...s.addresses, s.target, s.root, s.redirectTo].some((x) => x.toLowerCase().includes(needle))));
@@ -65,9 +69,11 @@ export function SitesView() {
   if (!cfg.data) return <div className="cd-lst"><Skeleton lines={6} /></div>;
 
   const count = (f: Filter) => sites.filter((s) => matches(s, f)).length;
-  const chips: [Filter, string][] = [['all', t('sites.f.all')], ['proxy', t('sites.f.proxy')], ['files', t('sites.f.files')], ['redirect', t('sites.f.redirect')], ['off', t('sites.f.off')]];
+  const chips: [Filter, string][] = [['all', t('sites.f.all')], ['proxy', t('sites.f.proxy')], ['files', t('sites.f.files')], ['redirect', t('sites.f.redirect')], ['tor', t('sites.f.tor')], ['off', t('sites.f.off')]];
   const close = () => go('sites', { site: null });
-  const editor = open ? <SiteEditor key={open === 'new' ? 'new' : siteKey(open)} site={open === 'new' ? null : open} onClose={close} /> : null;
+  const editor = open ? (
+    <SiteEditor key={open === 'new' ? n.site! : siteKey(open)} site={open === 'new' ? null : open} tor={n.site === 'new-tor'} mirror={mirror} onClose={close} />
+  ) : null;
 
   return (
     <div className="cd-split">
@@ -91,6 +97,7 @@ export function SitesView() {
             const name = s.addresses[0].replace(/^https?:\/\//, '').replace(/:\d+$/, '');
             const cert = presented.data?.[name] ?? undefined;
             const st = tlsState(cert, false, hasHttps(s), now);
+            const onTor = isOnionSite(s);
             const tg = targetOf(s, inst.kind === 'docker');
             const k = siteKey(s);
             return (
@@ -104,10 +111,14 @@ export function SitesView() {
                 <KindIcon kind={s.kind as SiteKind} />
                 <span className="cd-wr-dm">
                   <b>
-                    {s.addresses[0]}
+                    {displayAddress(s.addresses[0])}
                     {s.addresses.length > 1 && <span className="cd-more"> +{s.addresses.length - 1}</span>}
                   </b>
-                  {s.disabled ? <span className="cd-tls is-off">{t('sites.isOff')}</span> : presented.data || st.state === 'off' ? <Tls {...st} /> : <span className="cd-tls is-none">…</span>}
+                  {s.disabled ? (
+                    <span className="cd-tls is-off">{t('sites.isOff')}</span>
+                  ) : onTor ? (
+                    <span className="cd-tls is-tor"><Icon name="onion" size={13} />{t('sites.onTor')}</span>
+                  ) : presented.data || st.state === 'off' ? <Tls {...st} /> : <span className="cd-tls is-none">…</span>}
                 </span>
                 <Wire down={up === false && !s.disabled} />
                 <span className="cd-wr-to">
@@ -119,7 +130,7 @@ export function SitesView() {
           })
         )}
       </section>
-      {editor && (mobile ? <Sheet open onClose={close} title={open === 'new' ? t('editor.newTitle') : (open as SiteRef).addresses[0]}>{editor}</Sheet> : editor)}
+      {editor && (mobile ? <Sheet open onClose={close} title={open === 'new' ? t(n.site === 'new' ? 'editor.newTitle' : 'tor.newTitle') : displayAddress((open as SiteRef).addresses[0])}>{editor}</Sheet> : editor)}
     </div>
   );
 }
