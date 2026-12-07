@@ -669,8 +669,57 @@ export function upstreamURL(target: string): string | null {
 export function publicNames(addresses: string[]): string[] {
   return addresses
     .map((a) => a.replace(/^https?:\/\//, '').replace(/:\d+$/, '').replace(/\/.*$/, ''))
-    .filter((h) => /^[A-Za-z0-9*.-]+\.[A-Za-z]{2,}$/.test(h) && !/\.(local|lan|internal|home|test|localhost)$/i.test(h) && h !== 'localhost');
+    .filter((h) => /^[A-Za-z0-9*.-]+\.[A-Za-z]{2,}$/.test(h) && !/\.(local|lan|internal|home|test|localhost|onion)$/i.test(h) && h !== 'localhost');
 }
+
+/* ---------- Tor (.onion) ---------- */
+
+/** A v3 onion host name: 56 base32 characters and ".onion". */
+export const ONION_HOST = /^[a-z2-7]{56}\.onion$/;
+
+/**
+ * The onion address of a site, when it is a Tor site: `http://<56 chars>.onion:<port>`, where `port` is the local
+ * port Tor forwards to (127.0.0.1:<port>). Null for every other address.
+ */
+export function onionOf(address: string): { host: string; port: number } | null {
+  const m = address.match(/^http:\/\/([a-z2-7]{56}\.onion):(\d{1,5})$/);
+  return m ? { host: m[1], port: +m[2] } : null;
+}
+
+/** The onion address and local port of a site that answers on Tor (its first .onion address). */
+export function siteOnion(s: { addresses: string[] }): { host: string; port: number } | null {
+  for (const a of s.addresses) {
+    const o = onionOf(a);
+    if (o) return o;
+  }
+  return null;
+}
+
+/** Any address of the site is a .onion name (also written in ways the form does not create). */
+export const isOnionSite = (s: { addresses: string[] }): boolean =>
+  s.addresses.some((a) => /\.onion(:\d+)?(\/.*)?$/i.test(a.replace(/^https?:\/\//, '')));
+
+/** Caddy listens only on this machine: Tor is the only way in, so nobody can find the site from its IP. */
+export const ONION_BIND = 'bind 127.0.0.1';
+
+/** The `bind` lines of a site's extra directives limit it to loopback addresses. */
+export function boundToLoopback(s: { extra: string[] }): boolean {
+  const binds = s.extra.filter((x) => /^bind\s/.test(x));
+  if (!binds.length) return false;
+  return binds.every((b) => b.split(/\s+/).slice(1).every((h) => /^(127\.\d+\.\d+\.\d+|::1|\[::1\]|localhost)$/.test(h)));
+}
+
+/** A site block for Tor: `generateSite` output with `bind 127.0.0.1` as its first directive. */
+export function withOnionBind(block: string): string {
+  const i = block.indexOf('\n');
+  return `${block.slice(0, i)}\n\t${ONION_BIND}${block.slice(i)}`;
+}
+
+/** `header Onion-Location ...`: Tor Browser offers the .onion address to visitors of the normal site. */
+export const onionLocation = (host: string): string => `header Onion-Location http://${host}{uri}`;
+
+/** The Onion-Location line among a site's extra directives, if any. */
+export const onionLocationOf = (s: { extra: string[] }): string | undefined => s.extra.find((x) => /^header\s+Onion-Location\s/i.test(x));
 
 /** Short summary of what changed between two versions, for the history ("Added x", "Changed y"...). */
 export function summarize(before: string, after: string): { added: string[]; removed: string[]; changed: string[]; off: string[]; on: string[] } {
@@ -689,4 +738,25 @@ export function summarize(before: string, after: string): { added: string[]; rem
   }
   for (const [k, s] of a) if (!b.has(k)) r.removed.push(s.addresses[0]);
   return r;
+}
+
+/**
+ * Adds one directive line at the end of a site block, before its closing brace, without rewriting the other lines.
+ * Only for blocks written on several lines (`site.editable`).
+ */
+export function addDirective(text: string, site: Site, directive: string): string {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const close = lines[site.end];
+  const off = site.disabled ? OFF : '';
+  const body = site.disabled ? close.slice(close.startsWith(OFF) ? OFF.length : OFF.trimEnd().length) : close;
+  const ind = (body.match(/^[\t ]*/) ?? [''])[0];
+  lines.splice(site.end, 0, `${off}${ind}\t${directive}`);
+  return lines.join('\n');
+}
+
+/** Removes the `header Onion-Location http://<host>…` lines that point to `host` (one-line directives only). */
+export function dropOnionLocation(text: string, host: string): string {
+  const esc = host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^(${OFF.trimEnd()})?\\s*header\\s+Onion-Location\\s+"?http://${esc}(:\\d+)?(\\{uri\\})?"?\\s*$`, 'i');
+  return text.split('\n').filter((l) => !re.test(l)).join('\n');
 }

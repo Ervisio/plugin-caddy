@@ -6,6 +6,7 @@ import { t, tn } from '../i18n';
 import { Button } from '../kit';
 import { getSdk } from '../sdk';
 import { Wire } from '../ui/bits';
+import { displayAddress } from '../ui/format';
 
 /**
  * Overview widget (design 042 b): state line, then sites as small wired rows, problems first. It never asks for
@@ -52,7 +53,7 @@ export function SitesWidget() {
       <div className="cd-w-rows">
         {shown.map(({ s, up, to }) => (
           <button type="button" key={`${s.file}#${s.start}`} className={`cd-w-r${up === false ? ' is-down' : ''}`} onClick={open}>
-            <b>{s.addresses[0]}</b>
+            <b>{displayAddress(s.addresses[0])}</b>
             <Wire down={up === false} />
             <span className={`cd-w-to${up === false ? ' is-down' : ''}`}><i className={up === false ? 'is-down' : up ? 'is-ok' : ''} />{to}</span>
           </button>

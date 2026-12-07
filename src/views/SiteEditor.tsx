@@ -3,16 +3,20 @@ import { useEffect, useMemo, useState } from 'react';
 import bcrypt from 'bcryptjs';
 import { apply } from '../api/actions';
 import {
-  OFF, addSite, emptyForm, formOf, generateSite, lineMarks, logFileFor, removeSite, replaceSite, setSiteEnabled, type SiteForm,
+  OFF, addDirective, addSite, boundToLoopback, dropOnionLocation, emptyForm, formOf, generateSite, isOnionSite, lineMarks, logFileFor,
+  onionLocation, onionLocationOf, removeSite, replaceSite, setSiteEnabled, siteOnion, withOnionBind, type SiteForm,
 } from '../api/caddyfile';
 import { listContainers } from '../api/docker';
 import { run, errorText } from '../api/run';
-import { detection, useCurrent, type SiteRef } from '../api/state';
+import { detection, useCurrent, type Config, type SiteRef } from '../api/state';
 import { resource } from '../api/store';
+import { TorError, createOnion, listeningPorts, pickPort, removeOnion, tor, torReaches, type TorState } from '../api/tor';
 import { t } from '../i18n';
 import { Button, ConfirmDialog, Icon, IconButton, Input, Switch, toast } from '../kit';
-import { openInCaddyfile } from '../shell/nav';
+import { go, openInCaddyfile, siteKey } from '../shell/nav';
+import { displayAddress } from '../ui/format';
 import { KIND_ICON } from '../ui/icons';
+import type { Instance } from '../api/instances';
 
 type Kind = Exclude<SiteForm['kind'], 'custom'>;
 const KINDS: Kind[] = ['proxy', 'static', 'php', 'redirect'];
@@ -76,9 +80,11 @@ function suggestionsFor(key: string, docker: boolean, networks: string[], docker
 
 const ADDR = /^(https?:\/\/)?(\*\.)?[A-Za-z0-9.-]*[A-Za-z0-9](:\d{1,5})?$|^:\d{1,5}$/;
 
-function problems(f: SiteForm, wantPassword: string, hadHash: boolean): Record<string, string> {
+function problems(f: SiteForm, wantPassword: string, hadHash: boolean, newOnion: boolean): Record<string, string> {
   const e: Record<string, string> = {};
-  if (!f.addresses.length) e.addresses = t('editor.e.addresses');
+  if (newOnion) {
+    /* Tor gives the address when the site is saved */
+  } else if (!f.addresses.length) e.addresses = t('editor.e.addresses');
   else if (f.addresses.some((a) => !ADDR.test(a))) e.addresses = t('editor.e.address');
   if (f.kind === 'proxy' && !f.target.trim()) e.target = t('editor.e.target');
   if ((f.kind === 'static' || f.kind === 'php') && !f.root.startsWith('/')) e.root = t('editor.e.root');
@@ -91,11 +97,39 @@ function problems(f: SiteForm, wantPassword: string, hadHash: boolean): Record<s
   return e;
 }
 
-export function SiteEditor({ site, onClose }: { site: SiteRef | null; onClose(): void }) {
+/** Ports in use: listening on this machine, forwarded by Tor, or written in a site address. */
+async function usedPorts(cfg: Config, st: TorState | undefined): Promise<Set<number>> {
+  const used = new Set<number>();
+  const ss = await run('ports').catch(() => null);
+  if (ss) for (const p of listeningPorts(ss.stdout)) used.add(p);
+  for (const s of st?.services ?? []) used.add(s.port);
+  for (const s of cfg.sites) for (const a of s.addresses) {
+    const m = a.match(/:(\d{1,5})$/);
+    if (m) used.add(+m[1]);
+  }
+  return used;
+}
+
+/** The form of a new Tor site copied from a web site: same handler and options, its own address and log. */
+function mirrorForm(m: SiteRef): SiteForm {
+  const f = formOf(m);
+  return { ...f, addresses: [], options: { ...f.options, logFile: '' } };
+}
+
+/**
+ * The site editor. `site` = the site to edit, null for a new one; `tor` = a new site starts on Tor; `mirror` = a new
+ * Tor site that copies this web site (and can announce itself on it with Onion-Location).
+ */
+export function SiteEditor({ site, onClose, tor: startOnTor, mirror }: { site: SiteRef | null; onClose(): void; tor?: boolean; mirror?: SiteRef }) {
   const { inst, data } = useCurrent()!;
   const cfg = data.config.use().data!;
   const presented = data.presented.use().data;
-  const [form, setForm] = useState<SiteForm>(() => (site ? formOf(site) : emptyForm()));
+  const [form, setForm] = useState<SiteForm>(() => (site ? formOf(site) : mirror ? mirrorForm(mirror) : emptyForm()));
+  const [onTor, setOnTor] = useState(!site && (!!startOnTor || !!mirror));
+  const [announce, setAnnounce] = useState(!!mirror && mirror.editable && !onionLocationOf(mirror));
+  const torSt = tor.use();
+  const onion = site ? siteOnion(site) : null;
+  const newOnion = !site && onTor;
   const [addr, setAddr] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
@@ -110,6 +144,9 @@ export function SiteEditor({ site, onClose }: { site: SiteRef | null; onClose():
   useEffect(() => {
     if (form.kind === 'proxy') void sug.ensure(60_000);
   }, [form.kind]);
+  useEffect(() => {
+    if (newOnion || (site && !isOnionSite(site))) void tor.ensure(30_000);
+  }, [newOnion]);
 
   const file = site?.file ?? cfg.main;
   const text = cfg.files[file] ?? '';
@@ -123,8 +160,12 @@ export function SiteEditor({ site, onClose }: { site: SiteRef | null; onClose():
     setForm((f) => ({ ...f, options: { ...f.options, ...p } }));
   };
 
-  const errs = problems(form, password, !!form.options.auth?.hash);
-  const block = useMemo(() => generateSite(form, site ?? undefined), [form, site]);
+  const errs = problems(form, password, !!form.options.auth?.hash, newOnion);
+  const torBlock = newOnion ? torBlocker(inst, torSt.data) : null;
+  const block = useMemo(() => {
+    if (!newOnion) return generateSite(form, site ?? undefined);
+    return withOnionBind(generateSite({ ...form, addresses: ['http://<…>.onion:<port>'] }));
+  }, [form, site, newOnion]);
   const original = site ? text.split('\n').slice(site.start, site.end + 1).map((l) => (l.startsWith(OFF) ? l.slice(OFF.length) : l)).join('\n') : '';
   const marks = useMemo(() => lineMarks(original, block), [original, block]);
   const changed = !site || marks.some(Boolean) || original.split('\n').length !== block.split('\n').length;
@@ -133,19 +174,67 @@ export function SiteEditor({ site, onClose }: { site: SiteRef | null; onClose():
   const cert = name ? presented?.[name] : undefined;
   const certDays = cert ? Math.floor((cert.notAfter - Date.now()) / 86400e3) : null;
 
-  const commit = async (next: string, what: 'save' | 'off' | 'on' | 'delete') => {
+  const commit = async (next: string | Record<string, string>, what: 'save' | 'off' | 'on' | 'delete'): Promise<boolean> => {
     setBusy(what);
     setError('');
     try {
-      const r = await apply(inst, cfg, { [file]: next });
+      const r = await apply(inst, cfg, typeof next === 'string' ? { [file]: next } : next);
       if (r.ok) {
         toast.ok(t(`editor.done.${what}`), r.notRunning ? t('editor.notRunning') : t('shell.reloadedText'));
         onClose();
-      } else {
-        setError(t(`editor.fail.${r.stage}`, { output: r.output }));
+        return true;
       }
+      setError(t(`editor.fail.${r.stage}`, { output: r.output }));
     } catch (e) {
       setError(errorText(e));
+    } finally {
+      setBusy(null);
+    }
+    return false;
+  };
+
+  /** Deleting a Tor site also removes its onion service and the Onion-Location lines that point to it. */
+  const remove = async () => {
+    const next: Record<string, string> = { [file]: removeSite(text, site!) };
+    if (onion) {
+      for (const [p, body] of Object.entries(cfg.files)) {
+        const cur = next[p] ?? body;
+        const dropped = dropOnionLocation(cur, onion.host);
+        if (dropped !== cur) next[p] = dropped;
+      }
+    }
+    if (!(await commit(next, 'delete')) || !onion) return;
+    try {
+      if (await removeOnion(onion.port)) toast.ok(t('tor.removed'), t('tor.removedText'));
+    } catch (e) {
+      toast.err(t('tor.removeFailed'), e instanceof TorError ? t(`tor.fail.${e.stage}`, { output: e.output }) : errorText(e));
+    }
+  };
+
+  /** A new Tor site: Tor creates the onion service and its address first, then Caddy gets the site. */
+  const saveOnion = async (f: SiteForm) => {
+    setBusy('save');
+    setError('');
+    let port = 0;
+    try {
+      port = pickPort(await usedPorts(cfg, torSt.data));
+      const { host } = await createOnion(port);
+      f = { ...f, addresses: [`http://${host}:${port}`] };
+      if (f.options.accessLog && !f.options.logFile) f = { ...f, options: { ...f.options, logFile: logFileFor([host]) } };
+      const next: Record<string, string> = {};
+      if (mirror && announce) next[mirror.file] = addDirective(cfg.files[mirror.file] ?? '', mirror, onionLocation(host));
+      next[cfg.main] = addSite(next[cfg.main] ?? cfg.files[cfg.main] ?? '', withOnionBind(generateSite(f)));
+      const r = await apply(inst, cfg, next);
+      if (r.ok) {
+        toast.ok(t('tor.created'), `http://${host}`);
+        go('sites', { site: siteKey({ file: cfg.main, addresses: f.addresses }) });
+        return;
+      }
+      setError(t(`editor.fail.${r.stage}`, { output: r.output }));
+      await removeOnion(port).catch(() => {});
+    } catch (e) {
+      setError(e instanceof TorError ? t(`tor.fail.${e.stage}`, { output: e.output }) : errorText(e));
+      if (port && !(e instanceof TorError)) await removeOnion(port).catch(() => {});
     } finally {
       setBusy(null);
     }
@@ -156,12 +245,14 @@ export function SiteEditor({ site, onClose }: { site: SiteRef | null; onClose():
       setTouched(true);
       return;
     }
+    if (torBlock) return;
     let f = form;
     if (f.options.auth && password) {
       setBusy('save');
       const hash = await bcrypt.hash(password, 12);
       f = { ...f, options: { ...f.options, auth: { user: f.options.auth.user, hash } } };
     }
+    if (newOnion) return saveOnion(f);
     if (f.options.accessLog && !f.options.logFile) f = { ...f, options: { ...f.options, logFile: logFileFor(f.addresses) } };
     const b = generateSite(f, site ?? undefined);
     await commit(site ? replaceSite(text, site, b) : addSite(text, b), 'save');
@@ -178,10 +269,10 @@ export function SiteEditor({ site, onClose }: { site: SiteRef | null; onClose():
   return (
     <aside className="cd-ed" aria-label={site ? t('editor.aria', { name: site.addresses[0] }) : t('editor.newTitle')}>
       <div className="cd-edh">
-        <span className={`cd-lk2${cert && certDays !== null && certDays < 14 && !cert.local ? ' is-warn' : ''}`}><Icon name={site ? 'lock' : 'plus'} /></span>
+        <span className={`cd-lk2${cert && certDays !== null && certDays < 14 && !cert.local ? ' is-warn' : ''}`}><Icon name={onion || newOnion ? 'onion' : site ? 'lock' : 'plus'} /></span>
         <div>
-          <b>{site ? site.addresses[0] : t('editor.newTitle')}</b>
-          <span>{site ? t('editor.where', { kind: t(`kind.${site.kind}`), file: file.split('/').pop()!, line: site.start + 1 }) : t('editor.newText')}</span>
+          <b>{site ? displayAddress(site.addresses[0]) : newOnion ? t('tor.newTitle') : t('editor.newTitle')}</b>
+          <span>{site ? t('editor.where', { kind: t(`kind.${site.kind}`), file: file.split('/').pop()!, line: site.start + 1 }) : newOnion ? t('tor.newText') : t('editor.newText')}</span>
         </div>
         <IconButton icon="close" label={t('common.close')} onClick={onClose} />
       </div>
@@ -208,6 +299,24 @@ export function SiteEditor({ site, onClose }: { site: SiteRef | null; onClose():
         </div>
       )}
 
+      {!site && (
+        <div className="cd-net" role="radiogroup" aria-label={t('tor.network')}>
+          <button type="button" role="radio" aria-checked={!onTor} className={!onTor ? 'is-on' : ''} onClick={() => setOnTor(false)}>
+            <Icon name="globe" size={16} />
+            <span><b>{t('tor.web')}</b><small>{t('tor.webSub')}</small></span>
+          </button>
+          <button type="button" role="radio" aria-checked={onTor} className={onTor ? 'is-on' : ''} onClick={() => setOnTor(true)}>
+            <Icon name="onion" size={16} />
+            <span><b>{t('tor.tor')}</b><small>{t('tor.torSub')}</small></span>
+          </button>
+        </div>
+      )}
+
+      {newOnion ? (
+        <TorPanel inst={inst} st={torSt.data} loading={torSt.loading && !torSt.data} error={torSt.error?.message} onRetry={() => void tor.refresh()} mirror={mirror} announce={announce} onAnnounce={setAnnounce} />
+      ) : onion ? (
+        <OnionAddress host={onion.host} port={onion.port} exposed={!boundToLoopback(site!)} />
+      ) : (
       <div className="cd-fl">
         <label htmlFor="cd-addr">{t('editor.addresses')}</label>
         <div className={`cd-tags${show('addresses') ? ' is-bad' : ''}`}>
@@ -233,6 +342,7 @@ export function SiteEditor({ site, onClose }: { site: SiteRef | null; onClose():
         </div>
         <span className={`cd-hint${show('addresses') ? ' is-bad' : ''}`}>{show('addresses') && form.addresses.length ? errs.addresses : t('editor.addressesHint')}</span>
       </div>
+      )}
 
       {form.kind === 'proxy' && (
         <div className="cd-fl cd-combo">
@@ -282,7 +392,12 @@ export function SiteEditor({ site, onClose }: { site: SiteRef | null; onClose():
       <div className="cd-opts">
         <Opt on={form.options.compress} title={t('editor.o.compress')} sub={t('editor.o.compressSub')} onChange={(v) => setOpt({ compress: v })} />
         <Opt on={form.options.securityHeaders} title={t('editor.o.headers')} sub={t('editor.o.headersSub')} onChange={(v) => setOpt({ securityHeaders: v })} />
-        <Opt on={form.options.accessLog} title={t('editor.o.log')} sub={form.options.logFile || logFileFor(form.addresses)} onChange={(v) => setOpt({ accessLog: v, logFile: v ? form.options.logFile || logFileFor(form.addresses) : '' })} />
+        <Opt
+          on={form.options.accessLog}
+          title={t('editor.o.log')}
+          sub={newOnion ? t('tor.logSub') : form.options.logFile || logFileFor(form.addresses)}
+          onChange={(v) => setOpt({ accessLog: v, logFile: v && !newOnion ? form.options.logFile || logFileFor(form.addresses) : '' })}
+        />
         <Opt on={!!form.options.auth} title={t('editor.o.auth')} sub={t('editor.o.authSub')} onChange={(v) => setOpt({ auth: v ? site?.options.auth ?? { user: 'admin', hash: '' } : null })} />
       </div>
       {form.options.auth && (
@@ -307,7 +422,7 @@ export function SiteEditor({ site, onClose }: { site: SiteRef | null; onClose():
         <div className="cd-genh">
           <Icon name="code" size={14} />
           {t('editor.preview')}
-          <span>{site ? (changed ? t('editor.previewChanged') : t('editor.previewSame')) : t('editor.previewNew')}</span>
+          <span>{site ? (changed ? t('editor.previewChanged') : t('editor.previewSame')) : newOnion ? t('tor.previewNew') : t('editor.previewNew')}</span>
         </div>
         <pre>
           {block.split('\n').map((l, i) => (
@@ -328,12 +443,15 @@ export function SiteEditor({ site, onClose }: { site: SiteRef | null; onClose():
               {site.disabled ? t('editor.turnOn') : t('editor.turnOff')}
             </Button>
             <Button variant="ghost" className="cd-danger" icon="trash" disabled={!!busy} onClick={() => setConfirmDelete(true)}>{t('editor.delete')}</Button>
+            {!onion && !isOnionSite(site) && site.kind !== 'custom' && !site.disabled && torSt.data?.installed && torReaches(inst) && (
+              <Button variant="ghost" icon="onion" disabled={!!busy} title={t('tor.mirrorHint')} onClick={() => go('sites', { site: `tor:${siteKey(site)}` })}>{t('tor.mirror')}</Button>
+            )}
           </>
         )}
         <span className="cd-sp" />
         <Button onClick={onClose} disabled={!!busy}>{t('common.cancel')}</Button>
-        <Button variant="primary" icon="check" loading={busy === 'save'} disabled={!!busy || (!!site && !changed && !password) || (!!site && !site.editable)} onClick={() => void save()}>
-          {t('editor.save')}
+        <Button variant="primary" icon={newOnion ? 'onion' : 'check'} loading={busy === 'save'} disabled={!!busy || !!torBlock || (!!site && !changed && !password) || (!!site && !site.editable)} onClick={() => void save()}>
+          {newOnion ? t('tor.create') : t('editor.save')}
         </Button>
       </div>
 
@@ -341,9 +459,9 @@ export function SiteEditor({ site, onClose }: { site: SiteRef | null; onClose():
         <ConfirmDialog
           open={confirmDelete}
           onClose={() => setConfirmDelete(false)}
-          onConfirm={() => commit(removeSite(text, site), 'delete')}
-          title={t('editor.deleteTitle', { name: site.addresses[0] })}
-          description={t('editor.deleteText')}
+          onConfirm={() => remove()}
+          title={t('editor.deleteTitle', { name: displayAddress(site.addresses[0]) })}
+          description={onion ? t('tor.deleteText') : t('editor.deleteText')}
           confirmLabel={t('editor.delete')}
           danger
           icon="trash"
@@ -362,5 +480,85 @@ function Opt({ on, title, sub, onChange }: { on: boolean; title: string; sub: st
         <small>{sub}</small>
       </span>
     </label>
+  );
+}
+
+/** Why a new Tor site cannot be created now (null = it can). */
+function torBlocker(inst: Instance, st: TorState | undefined): string | null {
+  if (!torReaches(inst)) return 'docker';
+  if (!st) return 'loading';
+  if (!st.installed) return 'missing';
+  return null;
+}
+
+function TorPanel({ inst, st, loading, error, onRetry, mirror, announce, onAnnounce }: {
+  inst: Instance;
+  st: TorState | undefined;
+  loading: boolean;
+  error?: string;
+  onRetry(): void;
+  mirror?: SiteRef;
+  announce: boolean;
+  onAnnounce(v: boolean): void;
+}) {
+  const block = torBlocker(inst, st);
+  return (
+    <div className="cd-tor">
+      {block === 'docker' ? (
+        <div className="cd-note is-warn"><Icon name="alert" size={17} /><span>{t('tor.docker')}</span></div>
+      ) : loading ? (
+        <div className="cd-note"><Icon name="onion" size={17} /><span>{t('tor.checking')}</span></div>
+      ) : error && !st ? (
+        <div className="cd-note is-err"><Icon name="alert" size={17} /><span>{error} <button type="button" className="cd-linkbtn" onClick={onRetry}>{t('common.retry')}</button></span></div>
+      ) : block === 'missing' ? (
+        <div className="cd-note is-warn">
+          <Icon name="alert" size={17} />
+          <span>
+            <b>{t('tor.missing')}</b> {t('tor.missingText')} <code>sudo apt install tor</code> · <code>sudo pacman -S tor</code> · <code>sudo dnf install tor</code>
+            {' '}<button type="button" className="cd-linkbtn" onClick={onRetry}>{t('tor.checkAgain')}</button>
+          </span>
+        </div>
+      ) : st ? (
+        <div className="cd-note is-info">
+          <Icon name="onion" size={17} />
+          <span>
+            {t('tor.how')}
+            {!st.service.active && <> {t('tor.willStart')}</>}
+            {!st.included && <> {t('tor.willInclude')}</>}
+          </span>
+        </div>
+      ) : null}
+      {mirror && (
+        <div className="cd-note">
+          <Icon name="copy" size={17} />
+          <span>{t('tor.mirrorOf', { name: mirror.addresses[0] })}{mirror.extra.length ? ` ${t('tor.mirrorExtra')}` : ''}</span>
+        </div>
+      )}
+      {mirror && mirror.editable && !onionLocationOf(mirror) && (
+        <label className="cd-op">
+          <Switch checked={announce} onChange={onAnnounce} aria-label={t('tor.announce', { name: mirror.addresses[0] })} />
+          <span>
+            <b>{t('tor.announce', { name: mirror.addresses[0] })}</b>
+            <small>{t('tor.announceSub')}</small>
+          </span>
+        </label>
+      )}
+    </div>
+  );
+}
+
+function OnionAddress({ host, port, exposed }: { host: string; port: number; exposed: boolean }) {
+  const url = `http://${host}`;
+  return (
+    <div className="cd-fl">
+      <label>{t('tor.address')}</label>
+      <div className="cd-onion">
+        <Icon name="onion" size={16} />
+        <code>{url}</code>
+        <IconButton icon="copy" label={t('common.copy')} onClick={() => void navigator.clipboard?.writeText(url).then(() => toast.ok(t('tor.copied')))} />
+      </div>
+      <span className="cd-hint">{t('tor.addressHint', { port })}</span>
+      {exposed && <div className="cd-note is-warn"><Icon name="alert" size={17} /><span>{t('tor.exposed')}</span></div>}
+    </div>
   );
 }

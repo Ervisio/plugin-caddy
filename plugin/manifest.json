@@ -268,11 +268,87 @@
         ],
         "description": "List the ports that programs listen on (suggestions for a reverse proxy)",
         "name": "ports"
+      },
+      {
+        "argv": [
+          "tor",
+          "--version"
+        ],
+        "description": "Read the version of Tor (to know whether it is installed)",
+        "name": "tor-version"
+      },
+      {
+        "argv": [
+          "systemctl",
+          "show",
+          "tor.service",
+          "--no-pager",
+          "--property=LoadState,ActiveState,SubState,UnitFileState"
+        ],
+        "description": "Read the state of tor.service",
+        "name": "tor-show"
+      },
+      {
+        "admin": true,
+        "args": [
+          {
+            "maxLen": 7,
+            "pattern": "start|reload|restart"
+          }
+        ],
+        "argv": [
+          "systemctl",
+          "{0}",
+          "tor.service"
+        ],
+        "description": "Start, reload or restart tor.service (after a change to the onion services)",
+        "name": "tor-service",
+        "timeoutSec": 120
+      },
+      {
+        "admin": true,
+        "argv": [
+          "systemctl",
+          "enable",
+          "--now",
+          "tor.service"
+        ],
+        "description": "Start tor.service and start it at boot (when the first onion site is created)",
+        "name": "tor-enable",
+        "timeoutSec": 120
+      },
+      {
+        "admin": true,
+        "argv": [
+          "tor",
+          "--verify-config",
+          "-f",
+          "/etc/tor/torrc"
+        ],
+        "description": "Check Tor's configuration before Tor reloads it",
+        "name": "tor-verify",
+        "timeoutSec": 60
+      },
+      {
+        "admin": true,
+        "args": [
+          {
+            "maxLen": 80,
+            "pattern": "/var/lib/tor/ervisio-caddy-[a-z0-9]{1,32}/hostname"
+          }
+        ],
+        "argv": [
+          "cat",
+          "{0}"
+        ],
+        "description": "Read the .onion address Tor created for a site (only the hostname file of the plugin's own onion services, never their keys)",
+        "name": "onion-hostname"
       }
     ],
     "files": {
       "read": [
         "/etc/caddy",
+        "/etc/tor",
         "/var/lib/ervisio-caddy",
         {
           "admin": true,
@@ -287,6 +363,10 @@
         {
           "admin": true,
           "path": "/etc/caddy"
+        },
+        {
+          "admin": true,
+          "path": "/etc/tor"
         },
         {
           "admin": true,
@@ -394,7 +474,7 @@
       }
     ]
   },
-  "description": "Manage the Caddy web server, installed on the system or in a Docker container: sites, reverse proxies, the Caddyfile with history and checks, certificates and access logs.",
+  "description": "Manage the Caddy web server, installed on the system or in a Docker container: sites, reverse proxies, sites on the Tor network (.onion), the Caddyfile with history and checks, certificates and access logs.",
   "entry": "index.js",
   "homepage": "https://github.com/Ervisio/plugin-caddy",
   "icon": "globe",
