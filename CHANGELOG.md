@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.0 - 2026-12-07
+
+Publish sites on the Tor network (.onion): a new site can go on Tor instead of the web, and any site can get a copy on Tor ("Also on Tor"), announced to Tor Browser with Onion-Location. Tor creates the address from a file of the plugin's own (/etc/tor/ervisio-caddy.torrc), checked with tor --verify-config and rolled back when refused; Caddy serves the site on 127.0.0.1 only. New permissions: Tor's version and service (show, start, reload, restart, enable), tor --verify-config, the hostname of the plugin's own onion services, and the /etc/tor folder.
+
 ## [1.1.2] - 2026-11-06
 
 - Keep ErvisiOS content inside the Caddy window, with a fixed header/status bar and scrolling confined to the workspace. Fit the Caddyfile editor to resized windows.
